@@ -1,124 +1,219 @@
-// The game's rules and state, with no drawing and no browser in it: the player's turkey, the
-// pool of falling knives and corn cobs, spawning, collisions, score, lives and level. step() advances
-// one fixed step and returns what happened as bit flags, so the caller can react without the
-// world knowing about screens or sound. Nothing here allocates after createWorld returns.
-import { KNIFE, CORN, FIELD, LEVEL, LIVES, PLAYER, POOL_SIZE } from './config.js';
-
-export const KIND_KNIFE = 0;
-export const KIND_CORN = 1;
+// The game's rules and state, with no drawing and no browser in it: the run's
+// distance and score, the turkey, the farmer, the obstacles, and how they meet.
+// step() advances one fixed step and returns what happened as bit flags, so the
+// caller can play sounds and switch screens without the world knowing about them.
+import {
+  CORN_SCORE, ESCAPE_METERS, FEATHERS, GAP_CATCH, GAP_CORN, GAP_HIT, GROUND_Y, HIDE_TIME,
+  PIE_SCORE, PX_PER_METER, runSpeed, stageFor,
+} from './config.js';
+import { createTurkey } from './turkey.js';
+import { createFarmer } from './farmer.js';
+import {
+  KIND_BEAM, KIND_CORN, KIND_HAY, KIND_PIE, createObstacles,
+} from './obstacles.js';
 
 export const EVENT_HIT = 1;
-export const EVENT_CORN = 2;
-export const EVENT_OVER = 4;
+export const EVENT_PICKUP = 2;
+export const EVENT_CAUGHT = 4;
+export const EVENT_ESCAPED = 8;
+export const EVENT_HIDE = 16;
+export const EVENT_LAND = 32;
+export const EVENT_JUMP = 64;
+
+export const OUTCOME_NONE = 'none';
+export const OUTCOME_CAUGHT = 'caught';
+export const OUTCOME_ESCAPED = 'escaped';
 
 function overlaps(a, b) {
   return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
 }
 
 export function createWorld(random) {
-  const player = { x: 0, y: FIELD.groundY - PLAYER.height, width: PLAYER.width, height: PLAYER.height, invulnerable: 0 };
-  const items = [];
-  for (let index = 0; index < POOL_SIZE; index += 1) {
-    items.push({ active: false, kind: KIND_KNIFE, x: 0, y: 0, width: 0, height: 0, speed: 0 });
+  const turkey = createTurkey();
+  const farmer = createFarmer();
+  const obstacles = createObstacles(random);
+  const state = {
+    distancePx: 0,
+    score: 0,
+    // One-off bonuses (pie, escaping) kept apart from the distance score so
+    // the per-step recompute below never wipes them out.
+    bonus: 0,
+    corn: 0,
+    feathers: FEATHERS,
+    stage: 0,
+    time: 0,
+    outcome: OUTCOME_NONE,
+    over: false,
+    speed: 0,
+    // Little bursts and puffs the renderer draws: {x, y, vx, vy, life, color, size}.
+    particles: [],
+  };
+
+  function meters() {
+    return state.distancePx / PX_PER_METER;
   }
-  const state = { player, items, score: 0, lives: LIVES, level: 1, elapsed: 0, knifeTimer: 0, cornTimer: 0 };
 
   function reset() {
-    player.x = (FIELD.width - player.width) / 2;
-    player.invulnerable = 0;
-    for (const item of items) item.active = false;
+    state.distancePx = 0;
     state.score = 0;
-    state.lives = LIVES;
-    state.level = 1;
-    state.elapsed = 0;
-    state.knifeTimer = KNIFE.interval;
-    state.cornTimer = CORN.interval;
+    state.bonus = 0;
+    state.corn = 0;
+    state.feathers = FEATHERS;
+    state.stage = 0;
+    state.time = 0;
+    state.outcome = OUTCOME_NONE;
+    state.over = false;
+    state.speed = 0;
+    state.particles.length = 0;
+    turkey.reset();
+    farmer.reset();
+    obstacles.reset();
   }
 
-  function freeItem() {
-    for (let index = 0; index < items.length; index += 1) if (!items[index].active) return items[index];
-    return null;
+  function burst(x, y, color, count, power) {
+    for (let i = 0; i < count; i += 1) {
+      state.particles.push({
+        x, y,
+        vx: (random.next() - 0.5) * power,
+        vy: -random.next() * power * 0.8,
+        life: random.range(0.3, 0.7),
+        color,
+        size: random.range(3, 7),
+      });
+    }
   }
 
-  function spawnKnife() {
-    const item = freeItem();
-    if (item === null) return;
-    item.active = true;
-    item.kind = KIND_KNIFE;
-    item.width = KNIFE.minWidth + random() * (KNIFE.maxWidth - KNIFE.minWidth);
-    item.height = KNIFE.height;
-    item.x = random() * (FIELD.width - item.width);
-    item.y = -item.height;
-    item.speed = KNIFE.speed + KNIFE.speedPerLevel * (state.level - 1) + random() * KNIFE.speedJitter;
+  function dust() {
+    state.particles.push({
+      x: turkey.turkey.x + 8,
+      y: GROUND_Y - 4,
+      vx: -40 - random.next() * 40,
+      vy: -20 - random.next() * 30,
+      life: 0.4,
+      color: '#d8c49a',
+      size: 5,
+    });
   }
 
-  function spawnCorn() {
-    const item = freeItem();
-    if (item === null) return;
-    item.active = true;
-    item.kind = KIND_CORN;
-    item.width = CORN.size;
-    item.height = CORN.size;
-    item.x = random() * (FIELD.width - item.width);
-    item.y = -item.height;
-    item.speed = CORN.speed + CORN.speedPerLevel * (state.level - 1);
+  function hitTurkey() {
+    state.feathers -= 1;
+    farmer.close(GAP_HIT);
+    turkey.turkey.invulnerable = 1.4;
+    burst(turkey.turkey.x + 32, turkey.turkey.y + 30, '#e8a33c', 14, 260);
+    burst(turkey.turkey.x + 32, turkey.turkey.y + 30, '#a0522d', 8, 180);
+    if (state.feathers <= 0 || farmer.farmer.gap <= GAP_CATCH) {
+      state.over = true;
+      state.outcome = OUTCOME_CAUGHT;
+      return EVENT_HIT | EVENT_CAUGHT;
+    }
+    return EVENT_HIT;
   }
 
-  function knifeInterval() {
-    return Math.max(KNIFE.minInterval, KNIFE.interval * KNIFE.intervalScale ** (state.level - 1));
-  }
-
-  /**
-   * One fixed step. `direction` is -1, 0 or 1 (left, still, right). With `harmless` set (the title
-   * screen's backdrop) things fall but nothing touches the player and nothing scores.
-   */
-  function step(dt, direction, harmless) {
+  // One fixed step of a run in progress. `controls` carries jump (edge), slide
+  // (held) and pace (-1, 0, 1). With `attract` set the turkey runs on its own
+  // behind the title screen: nothing scores and nothing can catch it.
+  function step(dt, controls, attract) {
     let events = 0;
-    state.elapsed += dt;
-    state.level = Math.min(LEVEL.max, 1 + Math.floor(state.elapsed / LEVEL.seconds));
+    if (state.over) return events;
+    state.time += dt;
+    const m = meters();
+    state.stage = stageFor(m);
+    const pace = controls.pace;
+    const speed = runSpeed(m) * (pace > 0 ? 1.18 : pace < 0 ? 0.82 : 1);
+    state.speed = speed;
 
-    player.x = Math.min(FIELD.width - player.width, Math.max(0, player.x + direction * PLAYER.speed * dt));
-    if (player.invulnerable > 0) player.invulnerable = Math.max(0, player.invulnerable - dt);
-
-    state.knifeTimer -= dt;
-    if (state.knifeTimer <= 0) {
-      spawnKnife();
-      state.knifeTimer += knifeInterval();
+    if (controls.jump && turkey.jump()) events |= EVENT_JUMP;
+    if (!attract) {
+      if (turkey.turkey.hidden) {
+        turkey.turkey.hideTimer += dt;
+        if (turkey.turkey.hideTimer > HIDE_TIME) turkey.emerge();
+      }
+      const caught = farmer.step(dt, turkey.turkey.hidden, pace);
+      if (caught === 'caught') {
+        state.over = true;
+        state.outcome = OUTCOME_CAUGHT;
+        return EVENT_CAUGHT;
+      }
     }
-    state.cornTimer -= dt;
-    if (state.cornTimer <= 0) {
-      spawnCorn();
-      state.cornTimer += CORN.interval + random() * CORN.intervalJitter;
+
+    const landed = turkey.step(dt, controls.slide, speed);
+    if (landed === 'landed') events |= EVENT_LAND;
+
+    if (!turkey.turkey.hidden) {
+      state.distancePx += speed * dt;
+      state.score = Math.floor(meters()) + state.corn * CORN_SCORE + state.bonus;
+      if (Math.floor(state.time * 8) !== Math.floor((state.time - dt) * 8) && turkey.turkey.grounded) dust();
     }
 
-    for (let index = 0; index < items.length; index += 1) {
-      const item = items[index];
+    obstacles.maybeSpawn(meters(), state.stage);
+    const items = obstacles.items;
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const item = items[i];
       if (!item.active) continue;
-      item.y += item.speed * dt;
-      if (item.y > FIELD.groundY) {
-        item.active = false;
-        if (item.kind === KIND_KNIFE && !harmless) state.score += KNIFE.dodgePoints;
+      item.x -= speed * dt;
+      if (item.x + item.width < -80) {
+        items.splice(i, 1);
         continue;
       }
-      if (harmless || !overlaps(item, player)) continue;
-      if (item.kind === KIND_CORN) {
-        item.active = false;
-        state.score += CORN.points;
-        events |= EVENT_CORN;
-      } else if (player.invulnerable === 0) {
-        item.active = false;
-        state.lives -= 1;
-        player.invulnerable = PLAYER.invulnerable;
-        events |= EVENT_HIT;
-        if (state.lives === 0) {
-          events |= EVENT_OVER;
-          break;
+      if (attract) continue;
+      // A hidden turkey cannot be hit and cannot eat: it is inside the hay.
+      if (turkey.turkey.hidden) continue;
+      const body = turkey.box();
+      if (item.kind === KIND_HAY) {
+        // Ducking into a haystack while the farmer is close hides the turkey.
+        if (controls.slide && turkey.turkey.grounded && !turkey.turkey.hidden && overlaps(body, obstacles.box(item, state.time))) {
+          if (turkey.hide()) {
+            farmer.startSearch();
+            events |= EVENT_HIDE;
+          }
         }
+        continue;
       }
+      if (item.kind === KIND_CORN || item.kind === KIND_PIE) {
+        if (overlaps(body, obstacles.box(item, state.time))) {
+          item.active = false;
+          if (item.kind === KIND_CORN) {
+            state.corn += 1;
+            farmer.open(GAP_CORN);
+            burst(item.x + 17, item.y + 22, '#f2c94c', 8, 140);
+          } else {
+            state.feathers = Math.min(FEATHERS, state.feathers + 1);
+            state.bonus += PIE_SCORE;
+            burst(item.x + 22, item.y + 15, '#d2691e', 10, 160);
+          }
+          events |= EVENT_PICKUP;
+        }
+        continue;
+      }
+      // Hazards: a low beam only hurts a turkey that is not sliding.
+      if (item.kind === KIND_BEAM && turkey.turkey.sliding) continue;
+      if (turkey.turkey.invulnerable > 0) continue;
+      if (overlaps(body, obstacles.box(item, state.time))) {
+        item.active = false;
+        events |= hitTurkey();
+        if (state.over) return events;
+      }
+    }
+
+    for (let i = state.particles.length - 1; i >= 0; i -= 1) {
+      const p = state.particles[i];
+      p.life -= dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 500 * dt;
+      if (p.life <= 0) state.particles.splice(i, 1);
+    }
+
+    if (meters() >= ESCAPE_METERS) {
+      state.over = true;
+      state.outcome = OUTCOME_ESCAPED;
+      state.bonus += 500;
+      state.score = Math.floor(meters()) + state.corn * CORN_SCORE + state.bonus;
+      events |= EVENT_ESCAPED;
     }
     return events;
   }
 
   reset();
-  return { state, reset, step };
+  return { state, turkey, farmer, obstacles, meters, reset, step };
 }

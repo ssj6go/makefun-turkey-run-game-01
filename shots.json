@@ -1,5 +1,8 @@
+// Gobble Getaway's screenshot scenes: the URL each image in screenshots/
+// was rendered from, so anyone can reproduce the same frame from the game.
 [
-  { "name": "1-start.jpg", "query": "?shot=start&seed=1" },
+  { "name": "1-title.jpg", "query": "?shot=title&seed=1" },
   { "name": "2-play.jpg", "query": "?shot=play&seed=1" },
-  { "name": "3-end.jpg", "query": "?shot=end&seed=1" }
+  { "name": "3-escaped.jpg", "query": "?shot=escaped&seed=1" },
+  { "name": "4-caught.jpg", "query": "?shot=caught&seed=1" }
 ]

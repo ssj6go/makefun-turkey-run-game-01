@@ -1,14 +1,17 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
-// (several in a slow frame, none in a fast one), and the renderer paints what is there. The game
-// moves between four screens: title, play, paused and game over.
+// Boot and the one loop: input is read every frame, the world advances in fixed
+// 1/60 s steps (several in a slow frame, none in a fast one), and the renderer
+// paints what is there. The game moves between five screens: title, play,
+// paused, caught and escaped.
 //
-// ?seed=N fixes the falling pattern. ?shot=start|play|end (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { BEST_KEY, LIVES, STEP } from './config.js';
+// ?seed=N fixes the farm layout. ?shot=title|play|escaped|caught (with &seed=N)
+// stages that scene instead of running the loop, paints it twice and sets
+// window.__shotReady for a screenshot.
+import { BEST_KEY, STEP } from './config.js';
 import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_OVER } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+import { createAudio } from './audio.js';
+import { createWorld, EVENT_CAUGHT, EVENT_ESCAPED, EVENT_HIDE, EVENT_HIT, EVENT_JUMP, EVENT_LAND, EVENT_PICKUP, OUTCOME_CAUGHT, OUTCOME_ESCAPED } from './world.js';
+import { ACTION_CONFIRM, ACTION_JUMP, ACTION_MUTE, ACTION_PAUSE, createInput } from './input.js';
+import { AGAIN_BUTTON, START_BUTTON, createRenderer, SCREEN_CAUGHT, SCREEN_ESCAPED, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
 import { stageShot } from './shots.js';
 
 /** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
@@ -22,6 +25,7 @@ const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() 
 const canvas = document.getElementById('game');
 const status = document.getElementById('status');
 const world = createWorld(createRandom(seed));
+const audio = createAudio();
 const renderer = createRenderer(canvas);
 
 function readBest() {
@@ -40,11 +44,15 @@ function saveBest(value) {
   }
 }
 
+function inside(point, rect) {
+  return point.x >= rect.x && point.x <= rect.x + rect.width && point.y >= rect.y && point.y <= rect.y + rect.height;
+}
+
 function runShot(name) {
   const scene = stageShot(name, world);
   let painted = 0;
   function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
+    renderer.draw(world, scene.screen, scene.best);
     painted += 1;
     if (painted < 2) requestAnimationFrame(paint);
     else window.__shotReady = true;
@@ -68,57 +76,97 @@ function runGame() {
     world.reset();
     accumulator = 0;
     screen = SCREEN_PLAY;
-    announce(`Playing. ${LIVES} lives.`);
+    audio.unlock();
+    audio.gobble();
+    announce('Playing. Three feathers. Reach the forest gate at 1000 metres.');
   }
 
-  function endGame() {
-    screen = SCREEN_OVER;
+  function endGame(outcome) {
+    screen = outcome === OUTCOME_ESCAPED ? SCREEN_ESCAPED : SCREEN_CAUGHT;
     if (world.state.score > best) {
       best = world.state.score;
       saveBest(best);
     }
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
-  }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
+    if (outcome === OUTCOME_ESCAPED) {
+      audio.fanfare();
+      announce(`Escaped! Score ${world.state.score}. Best ${best}.`);
+    } else {
+      audio.sting();
+      announce(`Caught. Score ${world.state.score}. Best ${best}.`);
     }
   }
 
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, 0, true);
+  function handleActions(actions, click) {
+    if (actions & ACTION_MUTE) {
+      const muted = audio.toggleMute();
+      announce(muted ? 'Sound off.' : 'Sound on.');
       return;
     }
-    const events = world.step(STEP, input.direction(), false);
-    if (events & EVENT_OVER) endGame();
-    else if (events & EVENT_HIT) announce(world.state.lives === 1 ? 'Hit. 1 life left.' : `Hit. ${world.state.lives} lives left.`);
+    if (screen === SCREEN_TITLE) {
+      if ((actions & (ACTION_CONFIRM | ACTION_JUMP)) || inside(click, START_BUTTON)) startGame();
+      return;
+    }
+    if (screen === SCREEN_CAUGHT || screen === SCREEN_ESCAPED) {
+      if ((actions & (ACTION_CONFIRM | ACTION_JUMP)) || inside(click, AGAIN_BUTTON)) startGame();
+      return;
+    }
+    if (actions & ACTION_PAUSE) {
+      if (screen === SCREEN_PLAY) {
+        screen = SCREEN_PAUSED;
+        announce('Paused.');
+      } else if (screen === SCREEN_PAUSED) {
+        screen = SCREEN_PLAY;
+        announce('Playing.');
+      }
+    }
+  }
+
+  function step(actions) {
+    if (screen === SCREEN_TITLE) {
+      world.step(STEP, { jump: false, slide: false, pace: 0 }, true);
+      return;
+    }
+    const events = world.step(STEP, {
+      jump: Boolean(actions & ACTION_JUMP),
+      slide: input.sliding(),
+      pace: input.pace(),
+    }, false);
+    if (events & EVENT_JUMP) audio.jump();
+    if (events & EVENT_LAND) audio.land();
+    if (events & EVENT_PICKUP) audio.pickup();
+    if (events & EVENT_HIDE) {
+      audio.hide();
+      announce('Hidden in the haystack. The farmer is searching.');
+    }
+    if (events & EVENT_HIT) {
+      audio.hit();
+      announce(world.state.feathers === 1 ? 'Hit. One feather left.' : `Hit. ${world.state.feathers} feathers left.`);
+    }
+    if (events & EVENT_ESCAPED) endGame(OUTCOME_ESCAPED);
+    else if (events & EVENT_CAUGHT) endGame(OUTCOME_CAUGHT);
   }
 
   function frame(now) {
     requestAnimationFrame(frame);
     accumulator += Math.min((now - last) / 1000, MAX_FRAME);
     last = now;
-    handleActions();
+    // Take the one-shot presses once per frame and share them between the
+    // menu handling and the world step, so a jump is never eaten by a menu.
+    const actions = input.takeActions();
+    const click = input.takeClick();
+    handleActions(actions, click);
     if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
       while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
+        step(actions);
         accumulator -= STEP;
       }
     } else {
       accumulator = 0;
     }
-    renderer.draw(world.state, screen, best);
+    renderer.draw(world, screen, best);
   }
 
-  // Leaving the tab pauses a running game rather than letting knives fall unseen.
+  // Leaving the tab pauses a running game rather than letting the farmer close in unseen.
   document.addEventListener('visibilitychange', () => {
     if (document.hidden && screen === SCREEN_PLAY) {
       screen = SCREEN_PAUSED;
@@ -126,7 +174,7 @@ function runGame() {
     }
   });
 
-  announce('Turkey Dodge. Press Space or click to start.');
+  announce('Gobble Getaway. Press Space or click to start the escape.');
   requestAnimationFrame(frame);
 }
 
